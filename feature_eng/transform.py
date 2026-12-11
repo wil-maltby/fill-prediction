@@ -15,6 +15,7 @@ from pyspark.sql.types import (
 from fill_model import HORIZON_MS, FillModel, queue_ahead, trades_in_horizon
 from hist_data import apply_side, create_spark, infer_trades, jdbc_options, parse_levels, top_levels
 from maker import realized_vol
+import os
 
 # Hypothetical maker size. Queue features are relative to this; matches main.py.
 ORDER_SIZE = 1.0
@@ -479,7 +480,7 @@ def write_batch(spark, batch, mode):
 
     (
         jdbc_options(df.write)
-        .option("dbtable", "public.log_reg_features")
+        .option("dbtable", os.getenv('FEATURES'))
         .option("batchsize", "10000")
         .mode(mode)
         .save()
@@ -507,7 +508,7 @@ def row_from_spark(spark_row):
 
 def main():
 
-    spark = create_spark("LogRegFillFeatures")
+    spark = create_spark("FillFeatures")
 
     # read in orderbook data from DB
 
@@ -553,7 +554,7 @@ def main():
                 write_batch(spark, batch, mode)
 
                 row_count += len(batch)
-                if row_count % 30_000 == 0: print(f"completed writing {row_count} rows to table: public.log_reg_features")
+                if row_count % 30_000 == 0: print(f"completed writing {row_count} rows to features table")
 
                 batch = []
                 mode = "append"
