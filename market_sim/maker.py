@@ -148,9 +148,12 @@ class BasicMarketMaker:
         return min(self.max_spread, max(floor, book_target) + vol_addon)
 
     def observe_events(self, events):
+        
         # Book updates inside the 5s horizon. They are past data for the next decision.
+        
         if self.fill_scorer is None:
             return
+        
         for event in events:
             self.fill_scorer.observe_update(event["t"], event["mid"], event["trades"])
 

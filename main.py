@@ -10,7 +10,7 @@ import time
 if __name__ == "__main__":
 
     # =============================================================================================
-    #   Market Maker Testing
+    #   Market Maker Simulation
     # =============================================================================================
 
     # order book provides us with historical data to replay
@@ -100,21 +100,37 @@ if __name__ == "__main__":
         # get snapshot of the order book
 
         snapshot = order_book.snapshot()
+
         bids = snapshot["bids"]
         asks = snapshot["asks"]
         
+        # we consider placing orders every 5 seconds, and skip entirely if no bids or asks
+        
         if not bids or not asks:
             
-            _trades, covered, events = order_book.collect_trades(t0, HORIZON_MS)
+            # skip and fast forward orderbook by 5 seconds
+            # trades variable is ignored
+
+            trades, covered, events = order_book.collect_trades(t0, HORIZON_MS)
             
+            # feed to maker to allow scoring with fill probability model
+
             maker.observe_events(events)
             
+            # end loop if historical tape runs out of data
+
             if not covered:
                 break
             
+            # skip and fast forward 5 seconds because there are no bids or no asks
+
             t0 += HORIZON_MS
-            
             continue
+
+
+
+
+
 
         mid = snapshot["mid_price"]
         fair = maker.get_fair_price(snapshot)
@@ -122,8 +138,12 @@ if __name__ == "__main__":
         maker.orders = quotes
         
         for quote in quotes:
+
             quote["queue_ahead"] = queue_ahead(
-                quote["side"], quote["price"], order_book.bids, order_book.asks
+                quote["side"], 
+                quote["price"], 
+                order_book.bids, 
+                order_book.asks
             )
 
         best_bid_px, best_bid_sz = bids[0]

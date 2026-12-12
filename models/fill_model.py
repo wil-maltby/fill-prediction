@@ -34,6 +34,7 @@ from sklearn.metrics import (
 )
 from sklearn.preprocessing import StandardScaler
 
+
 # Brier Score Loss measures the accuracy of predicted probabilities. 
 # It is essentially the Mean Squared Error (MSE) applied to probabilities.
 
@@ -504,11 +505,15 @@ class FillScorer:
         return cls(bundle["model"], bundle["scaler"])
 
     def observe_update(self, t, mid, trades):
+        
         t = int(t)
+        
         for trade in trades or []:
             self.trades.append(trade)
+        
         if mid is None or mid <= 0:
             return
+        
         self.mids.append((t, float(mid)))
         self.mid_values.append(float(mid))
         self.update_times.append(t)
