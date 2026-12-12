@@ -1,20 +1,14 @@
-from collections import deque
-from datetime import datetime, timezone
-from itertools import groupby
-from pyspark.sql import Row
-from pyspark.sql.types import (
-    DoubleType,
-    IntegerType,
-    LongType,
-    StringType,
-    StructField,
-    StructType,
-    TimestampType,
-)
-
+from pyspark.sql.types import DoubleType, IntegerType, LongType, StringType, StructField, StructType, TimestampType
 from fill_model import HORIZON_MS, FillModel, queue_ahead, trades_in_horizon
-from hist_data import apply_side, create_spark, infer_trades, jdbc_options, parse_levels, top_levels
+from datetime import datetime, timezone
+from pyspark.sql import SparkSession
+from dotenv import load_dotenv
 from maker import realized_vol
+from itertools import groupby
+from collections import deque
+from pyspark.sql import Row
+from utils import *
+import json
 import os
 
 # Hypothetical maker size. Queue features are relative to this; matches main.py.
@@ -374,8 +368,9 @@ def reconstruct_group(rows):
         if last_u is not None and update_id is not None and update_id <= last_u:
             continue
 
-        bid_updates = parse_levels(row["bids"])
-        ask_updates = parse_levels(row["asks"])
+        bid_updates = json.loads(row["bids"]) # if row["bids"] else []
+        ask_updates = json.loads(row["asks"]) # if row["asks"] else []
+
         ts = row["ts"]
         cts = row["cts"] if "cts" in row else None
         clock = cts if cts is not None else ts
@@ -479,13 +474,18 @@ def write_batch(spark, batch, mode):
     df = df.coalesce(1)
 
     (
-        jdbc_options(df.write)
+        df
+        .write
+        .format("jdbc")
+        .option("url", os.getenv("DB_URL"))
+        .option("driver", os.getenv("DB_DRIVER"))
+        .option("user", os.getenv("USERNAME"))
+        .option("password", os.getenv("PASSWORD"))
         .option("dbtable", os.getenv('FEATURES'))
         .option("batchsize", "10000")
         .mode(mode)
         .save()
     )
-
 
 def row_from_spark(spark_row):
 
@@ -508,7 +508,17 @@ def row_from_spark(spark_row):
 
 def main():
 
-    spark = create_spark("FillFeatures")
+    load_dotenv()
+
+    spark = (
+        SparkSession
+        .builder
+        .appName("FillFeatures")
+        .config("spark.jars", os.getenv("JAR_PATH"))
+        .config("spark.driver.memory", "4g")
+        .config("spark.driver.maxResultSize", "2g")
+        .getOrCreate()
+    )
 
     # read in orderbook data from DB
 
@@ -517,8 +527,19 @@ def main():
         "ORDER BY source_file, ts, update_id, seq) AS orderbook_src"
     )
     
-    raw = jdbc_options(spark.read).option("dbtable", query).option("fetchsize", "50000").load()
-    
+    raw = (
+        spark
+        .read
+        .format("jdbc")
+        .option("url", os.getenv("DB_URL"))
+        .option("driver", os.getenv("DB_DRIVER"))
+        .option("user", os.getenv("USERNAME"))
+        .option("password", os.getenv("PASSWORD"))
+        .option("dbtable", query)
+        .option("fetchsize", "50000")
+        .load()
+    )
+
     # coalesce to 1 partition so toLocalIterator walks the SQL ORDER BY sequentially
     
     raw = raw.coalesce(1)

@@ -1,97 +1,7 @@
-import json
-import os
-
-from dotenv import load_dotenv
 from pyspark.sql import SparkSession
-
-
-def parse_levels(raw):
-    if raw is None:
-        return []
-    if isinstance(raw, str):
-        return json.loads(raw) if raw else []
-    return list(raw)
-
-
-def apply_side(book, levels, replace):
-    # Snapshot replaces the side; a delta patches sizes in place (0 removes the level).
-    if replace:
-        book.clear()
-    for price_s, size_s in levels:
-        price = float(price_s)
-        size = float(size_s)
-        if size == 0:
-            book.pop(price, None)
-        else:
-            book[price] = size
-
-
-def infer_trades(bids, asks, bid_updates, ask_updates):
-
-    # Infer other people's trades from an L2 delta. Size shrinks on a cancel or a trade;
-    # those cannot be told apart from the delta alone. Only treat a shrink as a trade if
-    # it happened at the current best bid or best ask. Deeper shrinks are assumed cancels.
-    # Require a two-sided book: false fills are worse than missed fills.
-
-    trades = []
-    if not bids or not asks:
-        return trades
-
-    best_bid = max(bids)
-    best_ask = min(asks)
-
-    for price_s, size_s in bid_updates:
-        price = float(price_s)
-        new_size = float(size_s)
-        old_size = bids.get(price, 0.0)
-        if price == best_bid and new_size < old_size:
-            trades.append({
-                "price": price,
-                "size": round(old_size - new_size, 8),
-                "side": "sell",
-            })
-
-    for price_s, size_s in ask_updates:
-        price = float(price_s)
-        new_size = float(size_s)
-        old_size = asks.get(price, 0.0)
-        if price == best_ask and new_size < old_size:
-            trades.append({
-                "price": price,
-                "size": round(old_size - new_size, 8),
-                "side": "buy",
-            })
-
-    return trades
-
-
-def top_levels(book, side, n=None):
-    prices = sorted(book, reverse=(side == "bid"))
-    if n is not None:
-        prices = prices[:n]
-    return [(px, book[px]) for px in prices]
-
-
-def create_spark(app_name):
-    load_dotenv()
-    return (
-        SparkSession.builder
-        .appName(app_name)
-        .config("spark.jars", os.getenv("JAR_PATH"))
-        .config("spark.driver.memory", "4g")
-        .config("spark.driver.maxResultSize", "2g")
-        .getOrCreate()
-    )
-
-
-def jdbc_options(spark_reader_or_writer):
-    return (
-        spark_reader_or_writer.format("jdbc")
-        .option("url", os.getenv("DB_URL"))
-        .option("driver", os.getenv("DB_DRIVER"))
-        .option("user", os.getenv("USERNAME"))
-        .option("password", os.getenv("PASSWORD"))
-    )
+from dotenv import load_dotenv
+from utils import *
+import os
 
 
 class OrderBook:
@@ -112,9 +22,17 @@ class OrderBook:
         self._spark = None
         self._rows = None
 
-        self._spark = create_spark("PostgreSQLConnection")
+        load_dotenv()
+        self._spark = (
+            SparkSession.builder
+            .appName("PostgreSQLConnection")
+            .config("spark.jars", os.getenv("JAR_PATH"))
+            .config("spark.driver.memory", "4g")
+            .config("spark.driver.maxResultSize", "2g")
+            .getOrCreate()
+        )
 
-        table = os.getenv("ORDERBOOK", "public.orderbook")
+        table = os.getenv("ORDERBOOK")
 
         # One JDBC query using the .env driver; collect once so the replay loop is local.
         query = (
@@ -125,7 +43,13 @@ class OrderBook:
         )
 
         df = (
-            jdbc_options(self._spark.read)
+            self._spark
+            .read
+            .format("jdbc")
+            .option("url", os.getenv("DB_URL"))
+            .option("driver", os.getenv("DB_DRIVER"))
+            .option("user", os.getenv("USERNAME"))
+            .option("password", os.getenv("PASSWORD"))
             .option("dbtable", query)
             .option("fetchsize", "50000")
             .load()
@@ -182,8 +106,8 @@ class OrderBook:
             "data": {
                 "s": row.symbol,
                 "u": row.update_id,
-                "b": parse_levels(row.bids),
-                "a": parse_levels(row.asks),
+                "b": json.loads(row.bids), # if row.bids else [],
+                "a": json.loads(row.asks), # if row.asks else [],
             },
         }
 
@@ -309,10 +233,13 @@ class OrderBook:
                 break
 
             msg_trades = []
+
             for trade in self.generate_tape():
+                
                 stamped = dict(trade)
                 stamped["t"] = clock
                 msg_trades.append(stamped)
+            
             trades.extend(msg_trades)
 
             if not self.update():
