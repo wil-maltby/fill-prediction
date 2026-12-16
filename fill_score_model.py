@@ -1,25 +1,5 @@
-"""Fill probability on public.log_reg_features: logistic regression vs XGBoost.
-
-The label and predictors are the ones written by transform_db.py. Both models
-share one chronological split at train_end_ts. Training rows whose 5s label
-window would reach into the test period are dropped. The test set is every
-row after train_end_ts and before test_end_ts. The table read stops there, so
-later book history is never loaded. XGBoost's tree count is chosen on the last
-10% of the training timestamps, then the booster is refit on the full training
-set and written to models/fill_xgb.joblib with the scaler the design matrix
-used. FillScorer loads that file and scores live quotes.
-"""
-
-import os
-import time
-from collections import deque
-
-import joblib
-import numpy as np
-import pandas as pd
-import psycopg
-from dotenv import load_dotenv
 from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
 from sklearn.metrics import (
     accuracy_score,
@@ -32,67 +12,24 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-from sklearn.preprocessing import StandardScaler
 
-
-# Brier Score Loss measures the accuracy of predicted probabilities. 
-# It is essentially the Mean Squared Error (MSE) applied to probabilities.
-
-# Log Loss measures how close a model's predicted probabilities are to the true labels, 
-# heavily penalizing confident wrong answers.
-
-
-from fill_model import HORIZON_MS, queue_ahead
-
-# Same 5s order life as FillModel and the backtest.
-# train_start_ts = 1785542400569  # 2026-07-31
-# do not run back test on overlapping data with train data
-
-train_end_ts = 1785974394869
-# Backtest in main.py starts at this instant. Keep it out of the trainer.
-test_end_ts = 1787202000169
-
-MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "fill_xgb.joblib")
-
-# Feature construction below matches transform_db.feature_row / orient_features.
-TRAIN_ORDER_SIZE = 1.0
-TICK_SIZE = 0.01
-DEPTH_LEVELS = 5
-VOL_WINDOW = 50
-LOOKBACK_1S_MS = 1000
-LOOKBACK_5S_MS = 5000
-TRADE_STALE_MS = 60_000
-HIST_MAXLEN = 10_000
-
-# Last 10% of training timestamps pick XGBoost's tree count. The test set is not used.
-EARLY_STOP_FRACTION = 0.90
-TARGET = "filled_5s"
-
-XGB_PARAMS = {
-    "n_estimators": 800,
-    "max_depth": 4,
-    "learning_rate": 0.05,
-    "min_child_weight": 200,
-    "subsample": 0.8,
-    "colsample_bytree": 0.8,
-    "reg_lambda": 1.0,
-    "objective": "binary:logistic",
-    "eval_metric": "logloss",
-    "tree_method": "hist",
-    "early_stopping_rounds": 40,
-    "random_state": 0,
-    "n_jobs": 4,
-}
-
-# Rows between database progress lines, and trees between XGBoost progress lines.
-LOAD_REPORT_EVERY = 100_000
-XGB_PROGRESS_EVERY = 25
+from dotenv import load_dotenv
+from utils import queue_ahead
+from collections import deque
+from parameters import *
+import joblib
+import numpy as np
+import pandas as pd
+import psycopg
+import time
+import os
 
 # Known at decision time. Identifiers, absolute prices, and the label are excluded.
 # touch_hit_rate_1s duplicates trade_count_1s. ticks_from_touch and inside_spread
 # duplicate quote_type. order_size and tick_size are constants in this build.
 # ticks_from_mid is half-spread in ticks minus ticks_from_touch, and it correlates
 # 0.997 with spread_bps here, so the spread is represented once.
+
 NUMERIC_FEATURES = [
     "spread_bps",
     "queue_ahead",
@@ -723,4 +660,5 @@ def main():
 
 
 if __name__ == "__main__":
+    
     main()

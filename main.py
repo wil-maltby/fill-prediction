@@ -1,11 +1,13 @@
-from fill_model import HORIZON_MS, FillModel, queue_ahead
+from fill_simulator import FillSimulator
 from orderbook import OrderBook
-from maker import BasicMarketMaker
-from fill_score import MODEL_PATH
-import matplotlib.pyplot as plt
-from utils import fmt_duration
+from maker import MarketMaker
+
 from parameters import *
+from utils import *
+
+import matplotlib.pyplot as plt
 import time
+import csv
 
 if __name__ == "__main__":
 
@@ -22,7 +24,7 @@ if __name__ == "__main__":
 
     # market maker interprets the data and makes trading decisions
 
-    maker = BasicMarketMaker(
+    maker = MarketMaker(
         order_size=order_size,
         spread=spread,
         kappa=kappa,
@@ -39,7 +41,7 @@ if __name__ == "__main__":
 
     # fill model decides which orders get filled
 
-    fill_model = FillModel()
+    fill_simulator = FillSimulator(horizon_ms=HORIZON_MS)
 
     # variables for progress & results tracking
 
@@ -127,16 +129,13 @@ if __name__ == "__main__":
             t0 += HORIZON_MS
             continue
 
+        # Feed the snapshot to the maker for decision making
 
-
-
-
-
-        mid = snapshot["mid_price"]
-        fair = maker.get_fair_price(snapshot)
         quotes = maker.place_orders(snapshot)
         maker.orders = quotes
         
+        # retrieve the existing size in the book at the price of the ask or bid quote, for all quotes
+
         for quote in quotes:
 
             quote["queue_ahead"] = queue_ahead(
@@ -146,14 +145,27 @@ if __name__ == "__main__":
                 order_book.asks
             )
 
+        # retrieve the best bid and ask prices and sizes
+
         best_bid_px, best_bid_sz = bids[0]
         best_ask_px, best_ask_sz = asks[0]
+
+        # collect orderbook activity within the time horizon
+
         trades, covered, events = order_book.collect_trades(t0, HORIZON_MS)
+
+        # feed the proposed trades to the ml model for fill probability scoring
+
         maker.observe_events(events)
+
+        # end the loop if the historical tape runs out of data
+
         if not covered:
             break
 
-        fills = fill_model.match(
+        # determine which orders get filled using the fill simulator
+
+        fills = fill_simulator.match(
             quotes,
             trades,
             t0=t0,
@@ -162,9 +174,16 @@ if __name__ == "__main__":
             best_bid_sz=best_bid_sz,
             best_ask_sz=best_ask_sz,
         )
+
+        # update the maker's position and cash based on the fills
+
         for fill in fills:
             maker.on_trade(fill)
 
+        # update variables for progress & results tracking
+
+        mid = snapshot["mid_price"]
+        fair = maker.get_fair_price(snapshot)
         steps.append(step)
         mids.append(mid)
         reservations.append(maker.reservation_price(fair, snapshot.get("ts")))
@@ -175,45 +194,100 @@ if __name__ == "__main__":
         market_spreads.append(snapshot.get("spread", 0.0))
 
         for quote in quotes:
+            
             if quote["side"] == "buy":
+
                 buy_orders_x.append(step)
                 buy_orders_y.append(quote["price"])
+
             elif quote["side"] == "sell":
+
                 sell_orders_x.append(step)
                 sell_orders_y.append(quote["price"])
 
         for fill in fills:
+
             if fill["side"] == "buy":
+                
                 buy_fills_x.append(step)
                 buy_fills_y.append(fill["price"])
+
             elif fill["side"] == "sell":
+
                 sell_fills_x.append(step)
                 sell_fills_y.append(fill["price"])
+
+        # increment time and step counter
 
         t0 += HORIZON_MS
         step += 1
 
+    # close the order book when simulation done
+
     order_book.close()
 
     # =============================================================================================
-    #   Results summary
+    #   Results Summary File
     # =============================================================================================
+
+    # results are saved to a new csv in the results folder each run
 
     avg_quoted = sum(quoted_spreads) / len(quoted_spreads) if quoted_spreads else 0.0
     avg_market = sum(market_spreads) / len(market_spreads) if market_spreads else 0.0
-    summary = (
-        f"steps={len(steps)} orders={len(buy_orders_x) + len(sell_orders_x)} "
-        f"fills={len(buy_fills_x) + len(sell_fills_x)} "
-        f"position={maker.position:.4f} wealth={maker.marked_wealth(mids[-1]) if mids else 0:.4f} "
-        f"avg_quoted={avg_quoted:.4f} avg_market={avg_market:.4f}"
-    )
-    if maker.fill_scorer is not None:
-        summary += f" model_quotes={maker.model_quotes} legacy_quotes={maker.legacy_quotes}"
-        if maker.model_quotes:
-            summary += f" avg_model_p_fill={maker.model_p_fill_sum / maker.model_quotes:.4f}"
-    print(summary)
 
-    print("writing plots", flush=True)
+    if maker.fill_scorer is None:
+        model_quotes = ""
+        legacy_quotes = ""
+        avg_model_p_fill = ""
+    else:
+        model_quotes = maker.model_quotes
+        legacy_quotes = maker.legacy_quotes
+        if maker.model_quotes:
+            avg_model_p_fill = maker.model_p_fill_sum / maker.model_quotes
+        else:
+            avg_model_p_fill = ""
+
+    row = {
+        "start_ts": start_ts,
+        "end_ts": end_ts,
+        "horizon_ms": HORIZON_MS,
+        "order_size": order_size,
+        "spread": spread,
+        "spread_mult": spread_mult,
+        "max_spread": max_spread,
+        "vol_window": vol_window,
+        "vol_mult": vol_mult,
+        "q_max": q_max,
+        "q_star": q_star,
+        "alpha": alpha,
+        "kappa": kappa,
+        "fee": maker.fee,
+        "model_path": MODEL_PATH if maker.fill_scorer is not None else "",
+        "steps": len(steps),
+        "orders": len(buy_orders_x) + len(sell_orders_x),
+        "fills": len(buy_fills_x) + len(sell_fills_x),
+        "position": maker.position,
+        "wealth": maker.marked_wealth(mids[-1]) if mids else 0.0,
+        "avg_quoted": avg_quoted,
+        "avg_market": avg_market,
+        "model_quotes": model_quotes,
+        "legacy_quotes": legacy_quotes,
+        "avg_model_p_fill": avg_model_p_fill,
+    }
+
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    results_path = f"results/results_{stamp}.csv"
+
+    with results_path.open("w", newline="") as results_file:
+        
+        writer = csv.DictWriter(results_file, fieldnames=list(row.keys()))
+        writer.writeheader()
+        writer.writerow(row)
+
+    # =============================================================================================
+    #   Results Charting
+    # =============================================================================================
+
     fig, axes = plt.subplots(4, 1, figsize=(12, 12), sharex=True)
 
     ax = axes[0]
@@ -253,16 +327,4 @@ if __name__ == "__main__":
     axes[3].grid(True, alpha=0.3)
 
     plt.tight_layout()
-    fig.savefig("market_maker_output.png")
-
-    # adding wealth only pnl plot
-
-    fig_wealth, ax_wealth = plt.subplots(figsize=(12, 4))
-    ax_wealth.plot(steps, wealth, color="gray", linewidth=1.2)
-    ax_wealth.set_xlabel("Step")
-    ax_wealth.set_ylabel("wealth")
-    ax_wealth.set_title("wealth")
-    ax_wealth.grid(True, alpha=0.3)
-    plt.tight_layout()
-    fig_wealth.savefig("wealth_pnl.png")
-    print("wrote market_maker_output.png and wealth_pnl.png", flush=True)
+    fig.savefig("results/market_maker_output.png")

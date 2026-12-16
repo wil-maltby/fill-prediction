@@ -1,5 +1,5 @@
 from collections import deque
-from fill_score import FillScorer
+from fill_score_model import FillScorer
 
 # Placements the fill model was trained on, in ticks from the same-side touch.
 # +1 improves inside the spread, 0 joins the touch, -1 sits one tick behind.
@@ -20,7 +20,7 @@ def realized_vol(mids):
     return var ** 0.5
 
 
-class BasicMarketMaker:
+class MarketMaker:
 
     def __init__(
         self,
@@ -59,7 +59,6 @@ class BasicMarketMaker:
         self._mids = deque(maxlen=vol_window)
         self.fill_scorer = None
         if fill_model_path:
-            
             self.fill_scorer = FillScorer.load(fill_model_path)
         self.model_quotes = 0
         self.legacy_quotes = 0

@@ -1,6 +1,7 @@
 from pyspark.sql import SparkSession
 from dotenv import load_dotenv
 from utils import *
+import json
 import os
 
 
@@ -202,11 +203,13 @@ class OrderBook:
 
     def collect_trades(self, t0, horizon_ms):
 
-        # Apply every message with clock <= t0 + horizon_ms. Trades inferred
-        # from those messages are stamped with that clock. A message past the
-        # horizon stays pending. covered is False when the replay ends first,
-        # which is the same tail drop the training label uses.
-
+        """
+        Apply every message with clock <= t0 + horizon_ms. Trades inferred
+        from those messages are stamped with that clock. A message past the
+        horizon stays pending. covered is False when the replay ends first,
+        which is the same tail drop the training label uses.
+        """
+    
         t1 = int(t0) + int(horizon_ms)
         trades = []
         events = []
@@ -276,12 +279,14 @@ class OrderBook:
         return infer_trades(self.bids, self.asks, data.get("b") or [], data.get("a") or [])
 
 
-    # return the current order book as a snapshot
-    # sorted by price and depth levels are optional
-    # mid is the BBO midpoint; microprice size-weights that midpoint toward the thinner side
-
     def snapshot(self):
 
+        """
+        return the current order book as a snapshot
+        sorted by price and depth levels are optional
+        mid is the BBO midpoint; microprice size-weights that midpoint toward the thinner side
+        """
+    
         bids = top_levels(self.bids, "bid", self.depth_levels)
         asks = top_levels(self.asks, "ask", self.depth_levels)
 
