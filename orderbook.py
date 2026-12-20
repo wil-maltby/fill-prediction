@@ -14,14 +14,14 @@ class OrderBook:
         self.asks = {}
         self.ts = None
         self.clock = None
-        self.last_clock = None
         self.symbol = None
         self.exhausted = False
 
         self._last_u = None
         self._pending = None
-        self._spark = None
         self._rows = None
+
+        # connect to local database
 
         load_dotenv()
         self._spark = (
@@ -33,15 +33,16 @@ class OrderBook:
             .getOrCreate()
         )
 
-        table = os.getenv("ORDERBOOK")
+        # query once so the replay loop is local
 
-        # One JDBC query using the .env driver; collect once so the replay loop is local.
         query = (
             "(SELECT ts, cts, type, symbol, update_id, bids, asks "
-            f"FROM {table} "
+            f"FROM {os.getenv("ORDERBOOK")} "
             f"WHERE ts BETWEEN '{start_ts}' AND '{end_ts}' "
             f"ORDER BY source_file, ts, update_id, seq) AS orderbook_replay"
         )
+
+        # fetch 50k rows per batch
 
         df = (
             self._spark
@@ -55,26 +56,16 @@ class OrderBook:
             .option("fetchsize", "50000")
             .load()
         )
-
-        rows = df.collect()
-        if rows:
-            last = rows[-1]
-            cts = getattr(last, "cts", None)
-            self.last_clock = int(cts if cts is not None else last.ts)
-        self._rows = iter(rows)
+        
+        self._rows = iter(df.collect())
         self._spark.stop()
         self._spark = None
 
-        # Initialize the order book to skip forward to the first snapshot message (not a delta update)
-        # A delta is only the level changes, not the entire order book.
+        # initialize order book to skip forward to the first snapshot message (not a delta update)
 
         while True:
 
             msg = self._read_message()
-
-            if msg is None:
-
-                raise ValueError("No order book messages found")
 
             if msg.get("type") == "snapshot":
 
@@ -82,10 +73,12 @@ class OrderBook:
                 break
 
 
-    # read the next message from the single orderbook query
-
     def _read_message(self):
-
+    
+        """
+        read the next message from the single orderbook query
+        """
+        
         try:
 
             row = next(self._rows)
@@ -95,31 +88,30 @@ class OrderBook:
             self.exhausted = True
             return None
 
-        ts = row.ts
-        cts = getattr(row, "cts", None)
-        # Same clock as transform_db: cts when it is present, otherwise ts.
-        clock = cts if cts is not None else ts
-
         return {
-            "ts": ts,
-            "clock": int(clock) if clock is not None else None,
+            "ts": row.ts,
+            "clock": int(row.cts),
             "type": row.type,
             "data": {
                 "s": row.symbol,
                 "u": row.update_id,
-                "b": json.loads(row.bids), # if row.bids else [],
-                "a": json.loads(row.asks), # if row.asks else [],
+                "b": json.loads(row.bids),
+                "a": json.loads(row.asks),
             },
         }
 
-
-    # checks the next message is applicable to the order book
-    # get the u value (incrementing message ID) for the next message & check its after last message
-    # if consume is True, remove the message from the queue
-
+    
     def _next_applicable(self, consume=False):
 
+        """
+        checks the next message is applicable to the order book
+        get the u value (incrementing message ID) for the next message & check it is after last message
+        if consume is True, remove the message from the queue
+        """
+    
         while True:
+
+            # if there are messages left, we have a pending message
 
             if self._pending is None and not self.exhausted:
 
@@ -127,43 +119,55 @@ class OrderBook:
 
             msg = self._pending
 
+            # return None when we've exhausted the replay and nothing is left pending
+
             if msg is None:
 
                 return None
                 
-            u = (msg.get("data") or {}).get("u")
+            u = msg.get("data").get("u")
 
-            if self._last_u is not None and u is not None and u <= self._last_u:
+            # avoid processing duplicate messages from overlapping data files
+
+            if u <= self._last_u:
 
                 self._pending = None
                 continue
+
+            # remove message from the queue if consume is True
 
             if consume:
 
                 self._pending = None
 
+            # return the message
+
             return msg
 
 
-    # apply the new message to the order book
-    # bids and asks are applied separately using apply_side
-
     def _apply(self, msg):
+
+        """
+        apply the new message to the order book
+        bids and asks are applied separately using apply_side
+        """
         
-        data = msg.get("data") or {}
-        is_snapshot = msg.get("type") == "snapshot"
+        # get bids/asks from message and whether it is a snapshot
+
+        data = msg.get("data")
+        snpsht_bool = msg.get("type") == "snapshot"
+
+        # update the bids and asks individually using apply_side
         
-        apply_side(self.bids, data.get("b") or [], replace=is_snapshot)
-        apply_side(self.asks, data.get("a") or [], replace=is_snapshot)
+        apply_side(self.bids, data.get("b"), replace=snpsht_bool)
+        apply_side(self.asks, data.get("a"), replace=snpsht_bool)
         
+        # update other info from message
+
         self.ts = msg.get("ts")
         self.clock = msg.get("clock", self.ts)
         self.symbol = data.get("s", self.symbol)
-        
-        u = data.get("u")
-
-        if u is not None:
-            self._last_u = u
+        self._last_u = data.get("u")
 
 
     @property
@@ -186,11 +190,13 @@ class OrderBook:
         return min(self.asks) - max(self.bids)
 
 
-    # update the order book with the next applicable message using _apply
-    # consume=True removes the message from the queue
-
     def update(self):
-
+        
+        """
+        update the order book with the next applicable message using _apply
+        consume=True removes the message from the queue
+        """
+        
         msg = self._next_applicable(consume=True)
 
         if msg is None:
@@ -204,36 +210,42 @@ class OrderBook:
     def collect_trades(self, t0, horizon_ms):
 
         """
-        Apply every message with clock <= t0 + horizon_ms. Trades inferred
-        from those messages are stamped with that clock. A message past the
-        horizon stays pending. covered is False when the replay ends first,
-        which is the same tail drop the training label uses.
+        Apply every message with clock <= t0 + horizon_ms
+        Trades inferred from those messages are stamped with that clock
+        Covered is False when the replay ends first
         """
     
+        # calculate the end time and initialize tracker variables
+
         t1 = int(t0) + int(horizon_ms)
         trades = []
         events = []
         covered = False
 
+        # loop through messages until end time is reached OR replay ends first (covered stays False)
+
         while True:
+
+            # get the next applicable message
 
             msg = self._next_applicable(consume=False)
 
+            # end the loop if there are no more messages, covered stays False
+
             if msg is None:
                 break
+        
+            # check the clock value from the message
 
-            clock = msg.get("clock")
+            clock = int(msg.get("clock"))
 
-            if clock is None:
-                if not self.update():
-                    break
-                continue
-
-            clock = int(clock)
+            # end the loop if clock is past the end time
 
             if clock > t1:
                 covered = True
                 break
+
+            # generate trades implied by the message
 
             msg_trades = []
 
@@ -242,31 +254,40 @@ class OrderBook:
                 stamped = dict(trade)
                 stamped["t"] = clock
                 msg_trades.append(stamped)
+
+            # add the msg_trades list to the trades list to continuously
+            # build the list of trades over the horizon
             
             trades.extend(msg_trades)
 
+            # if there's no next message, update this iteration's events and break
+
             if not self.update():
+
                 events.append({"t": clock, "mid": None, "trades": msg_trades})
                 break
 
-            events.append({"t": clock, "mid": self._feature_mid(), "trades": msg_trades})
+            # add the current iteration's events to the events list
+
+            events.append({"t": clock, "mid": self.mid_price, "trades": msg_trades})
+
+            # set covered to True if we made it the full horizon
 
             if clock >= t1:
                 covered = True
 
         return trades, covered, events
 
-    def _feature_mid(self):
-        # Training drops a one-sided or crossed book. Those updates still carry trades.
-        if not self.bids or not self.asks or self.spread <= 0:
-            return None
-        return self.mid_price
-
-
-    # Trades implied by the next message. Leaves that message pending.
-    # Snapshots replace the book and do not imply trades.
 
     def generate_tape(self):
+    
+        """
+        Trades implied by the next message. Leaves that message pending.
+        These trades are what do or do not fill our order.
+        Snapshots replace the book and do not imply trades.
+        """
+
+        # get the next applicable message BUT do not consume it yet
 
         msg = self._next_applicable(consume=False)
 
@@ -274,25 +295,32 @@ class OrderBook:
 
             return []
         
-        data = msg.get("data") or {}
+        # get bids and asks then infer trades
 
-        return infer_trades(self.bids, self.asks, data.get("b") or [], data.get("a") or [])
+        data = msg.get("data")
+        trades = infer_trades(self.bids, self.asks, data.get("b"), data.get("a"))
+
+        return trades
 
 
     def snapshot(self):
 
         """
         return the current order book as a snapshot
-        sorted by price and depth levels are optional
-        mid is the BBO midpoint; microprice size-weights that midpoint toward the thinner side
         """
+
+        # get the top levels of the bids and asks
     
         bids = top_levels(self.bids, "bid", self.depth_levels)
         asks = top_levels(self.asks, "ask", self.depth_levels)
 
+        # we protect against a one-sided book here
+
         mid = (bids[0][0] + asks[0][0]) / 2.0 if bids and asks else 0.0
         spread = (asks[0][0] - bids[0][0]) if bids and asks else 0.0
         
+        # calculate the microprice
+
         if bids and asks:
             bid_px, bid_sz = bids[0]
             ask_px, ask_sz = asks[0]
@@ -300,6 +328,8 @@ class OrderBook:
             micro = (ask_px * bid_sz + bid_px * ask_sz) / depth if depth > 0 else mid
         else:
             micro = 0.0
+
+        # return the snapshot
 
         return {
             "mid_price": mid,
@@ -310,14 +340,4 @@ class OrderBook:
             "ts": self.ts,
             "clock": self.clock,
         }
-
-
-    def close(self):
-
-        self._rows = None
-
-        if self._spark is not None:
-
-            self._spark.stop()
-            self._spark = None
 

@@ -53,17 +53,29 @@ def apply_side(book, levels, replace):
     Snapshot replaces the side; a delta patches sizes in place (0 removes the level)
     """
     
+    # if it is a snapshot, clear the book
+    # otherwise, it's a delta with only prices/levels that changed
+
     if replace:
         book.clear()
+
+    # apply the levels
 
     for price_s, size_s in levels:
 
         price = float(price_s)
         size = float(size_s)
 
+        # if the size is 0, remove the level
+
         if size == 0:
+
             book.pop(price, None)
+        
+        # otherwise, add the level
+
         else:
+
             book[price] = size
 
 
@@ -85,10 +97,6 @@ def infer_trades(bids, asks, bid_updates, ask_updates):
     """
 
     trades = []
-
-    if not bids or not asks:
-        return trades
-
     best_bid = max(bids)
     best_ask = min(asks)
 
@@ -99,6 +107,7 @@ def infer_trades(bids, asks, bid_updates, ask_updates):
         old_size = bids.get(price, 0.0)
         
         if price == best_bid and new_size < old_size:
+
             trades.append({
                 "price": price,
                 "size": round(old_size - new_size, 8),
@@ -112,6 +121,7 @@ def infer_trades(bids, asks, bid_updates, ask_updates):
         old_size = asks.get(price, 0.0)
 
         if price == best_ask and new_size < old_size:
+            
             trades.append({
                 "price": price,
                 "size": round(old_size - new_size, 8),
@@ -129,19 +139,4 @@ def top_levels(book, side, n=None):
         prices = prices[:n]
     
     return [(px, book[px]) for px in prices]
-
-
-def fmt_duration(seconds):
-
-    seconds = max(int(round(seconds)), 0)
-    hours, rem = divmod(seconds, 3600)
-    minutes, secs = divmod(rem, 60)
-
-    if hours:
-        return f"{hours}h {minutes:02d}m {secs:02d}s"
-
-    if minutes:
-        return f"{minutes}m {secs:02d}s"
-        
-    return f"{secs}s"
 

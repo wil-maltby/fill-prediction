@@ -85,7 +85,13 @@ if __name__ == "__main__":
             frac = min(max((int(t0) - start_ts) / span, 0.0), 1.0)
             
             if 0.0 < frac < 1.0:
-                eta = fmt_duration(elapsed * (1.0 - frac) / frac)
+
+                seconds = elapsed * (1.0 - frac) / frac
+                seconds = max(int(round(seconds)), 0)
+                hours, rem = divmod(seconds, 3600)
+                minutes, secs = divmod(rem, 60)
+                eta = f"{hours}h {minutes:02d}m {secs:02d}s"
+            
             elif frac >= 1.0:
                 eta = "0s"
             else:
@@ -221,10 +227,6 @@ if __name__ == "__main__":
 
         t0 += HORIZON_MS
         step += 1
-
-    # close the order book when simulation done
-
-    order_book.close()
 
     # =============================================================================================
     #   Results Summary File
