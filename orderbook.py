@@ -324,7 +324,7 @@ class OrderBook:
         mid = (bids[0][0] + asks[0][0]) / 2.0 if bids and asks else 0.0
         spread = (asks[0][0] - bids[0][0]) if bids and asks else 0.0
         
-        # calculate the microprice
+        # calculate the microprice (weighted average of the best bid and ask)
 
         if bids and asks:
             bid_px, bid_sz = bids[0]

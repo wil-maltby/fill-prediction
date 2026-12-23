@@ -128,3 +128,19 @@ def top_levels(book, side, n=None):
 
     return [(px, book[px]) for px in prices]
 
+
+def realized_vol(mids):
+
+    """
+    Calculate the realized volatility of a list of midpoints (ie standard deviation of the differences)
+    """
+
+    if len(mids) < 2:
+        return 0.0
+
+    diffs = [mids[i] - mids[i - 1] for i in range(1, len(mids))]
+    mean = sum(diffs) / len(diffs)
+    var = sum((diff - mean) ** 2 for diff in diffs) / len(diffs)
+
+    return var ** 0.5
+

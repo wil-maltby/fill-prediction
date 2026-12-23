@@ -1,23 +1,7 @@
-from collections import deque
 from fill_score_model import FillScorer
-
-# Placements the fill model was trained on, in ticks from the same-side touch.
-# +1 improves inside the spread, 0 joins the touch, -1 sits one tick behind.
-TOUCH_PLACEMENTS = (
-    ("join", 0),
-    ("improve", 1),
-    ("behind", -1),
-)
-TICK_SIZE = 0.01
-
-
-def realized_vol(mids):
-    if len(mids) < 2:
-        return 0.0
-    diffs = [mids[i] - mids[i - 1] for i in range(1, len(mids))]
-    mean = sum(diffs) / len(diffs)
-    var = sum((diff - mean) ** 2 for diff in diffs) / len(diffs)
-    return var ** 0.5
+from parameters import TICK_SIZE
+from utils import realized_vol
+from collections import deque
 
 
 class MarketMaker:
@@ -44,10 +28,7 @@ class MarketMaker:
         self.alpha = alpha
         self.start_ts = start_ts
         self.end_ts = end_ts
-        if start_ts is None or end_ts is None:
-            self.span = 0
-        else:
-            self.span = end_ts - start_ts
+        self.span = end_ts - start_ts
         self.fee = fee
         self.spread_mult = spread_mult
         self.max_spread = max_spread
@@ -65,100 +46,127 @@ class MarketMaker:
         self.model_p_fill_sum = 0.0
 
     def get_fair_price(self, market_data):
+
+        """
+        Get fair price = microprice if available, otherwise mid price
+        """
+
         micro = market_data.get("microprice")
-        if micro is not None and micro > 0:
+
+        if micro > 0:
             return micro
-
-        bids = market_data.get("bids") or []
-        asks = market_data.get("asks") or []
-        if bids and asks:
-            bid_px, bid_sz = bids[0]
-            ask_px, ask_sz = asks[0]
-            depth = bid_sz + ask_sz
-            if depth > 0:
-                return (ask_px * bid_sz + bid_px * ask_sz) / depth
-
-        return market_data.get("mid_price", 100.0)
-
-    # The reservation price is the "private valuation" at which the market maker is indifferent to buying or selling an additional unit,
-    # taking into account their current inventory, risk aversion, and how much time is left to trade.
-    #
-    # In this implementation, reservation price = fair - position * (kappa * tau + alpha):
-    #   - fair: microprice when the BBO has size, otherwise raw mid.
-    #   - position: current inventory held by the maker.
-    #   - kappa: parameter controlling risk aversion to inventory (higher = more sensitive).
-    #   - tau: fraction of the [start_ts, end_ts] window still ahead.
-    #   - alpha: static penalty for inventory (encourages makers to stay closer to flat).
-    #
-    # The term (kappa * tau + alpha) is the effective penalty per unit inventory.
-    # When the maker holds a positive position, this lowers their reservation price (they'll only buy at a discount).
-    # When the position is negative, it raises their reservation price (they'll only sell at a premium).
-    # As time runs out (tau → 0), risk aversion drops, and reservation price approaches fair - position * alpha.
+        else:
+            return market_data.get("mid_price", 100.0)
 
     def time_remaining(self, ts):
-        # Missing or zero-length window keeps the full inventory penalty.
-        if self.span <= 0 or ts is None:
-            return 1.0
-        return min(1.0, max((self.end_ts - ts) / self.span, 0.0))
 
-    def reservation_price(self, mid, ts):
+        """
+        Calculate the fraction of the time remaining in the trading window
+        """
+
+        time_remaining = min(1.0, max((self.end_ts - ts) / self.span, 0.0))
+        
+        return time_remaining
+
+    def reservation_price(self, fair_price, ts):
+
+        """
+        The reservation price is the "private valuation" at which the market maker is indifferent to buying or selling an additional unit,
+        taking into account their current inventory, risk aversion, and how much time is left to trade.
+        The term (kappa * tau + alpha) is the effective penalty per unit inventory.
+        When the maker holds a positive position, this lowers their reservation price (they'll only buy at a discount).
+        """
+
         tau = self.time_remaining(ts)
-        return mid - self.position * (self.kappa * tau + self.alpha)
+
+        # fair_price: microprice when the BBO has size, otherwise raw mid.
+        # position: current inventory held by the maker.
+        # kappa: parameter controlling risk aversion to inventory (higher = more sensitive).
+        # tau: fraction of the [start_ts, end_ts] window still ahead.
+        # alpha: static penalty for inventory (encourages makers to stay closer to flat).
+
+        reservation_price = fair_price - self.position * (self.kappa * tau + self.alpha)
+        
+        return reservation_price
 
     def marked_wealth(self, mid):
+
+        """"
+        Calculate the marked wealth of the market maker
+        """
         
         return self.cash + self.position * mid
 
-    # Quoted width is no longer a constant. Reservation still sets the quote *center*;
-    # this sets how far bid/ask sit from that center.
-    #
-    # quote_spread = clamp(max(floor, book * spread_mult) + vol_mult * sigma, floor, max)
-    #   - floor: max(self.spread, 2 * fee * mid). Covers a round-trip fee and a
-    #     minimum half-spread so we never sit inside a tight book for free.
-    #   - book * spread_mult: track live BBO width (spread_mult=0.85 sits just inside).
-    #   - vol_mult * sigma: widen when the mid has been jumping over the last vol_window
-    #     snapshots. sigma is the stdev of successive mid changes, in price units.
-    #   - max_spread: cap so a one-sided / gapped book does not send quotes to the moon.
-
-    def _update_vol(self, mid):
-        if mid > 0:
-            self._mids.append(mid)
-
-    def realized_vol(self):
-        return realized_vol(self._mids)
-
     def quote_spread(self, market_data):
-        mid = market_data.get("mid_price", 0.0)
-        bids = market_data.get("bids") or []
-        asks = market_data.get("asks") or []
+        
+        """
+        quote_spread chooses how wide the makers two-sided quote 
+        should be: full distance from bid to ask, in price units.
+        The reservation price decides where the quote is centered, 
+        after inventory skew.
+        """
 
-        if mid <= 0 or not bids or not asks:
+        mid = market_data.get("mid_price", 0.0)
+        bids = market_data.get("bids")
+        asks = market_data.get("asks")
+
+        if mid <= 0:
             return self.spread
 
-        market_spread = market_data.get("spread")
-        if market_spread is None:
-            market_spread = asks[0][0] - bids[0][0]
+        # floor is round-trip fee plus a minimum width
 
-        fee_floor = 2.0 * self.fee * mid
-        floor = max(self.spread, fee_floor)
-        book_target = self.spread_mult * market_spread
-        vol_addon = self.vol_mult * self.realized_vol()
+        floor = max(self.spread, 2.0 * self.fee * mid)
 
-        return min(self.max_spread, max(floor, book_target) + vol_addon)
+        # get actual best bid and offer (BBO) width
+
+        book_spread = market_data.get("spread")
+        if book_spread is None:
+            book_spread = asks[0][0] - bids[0][0]
+
+        # spread_mult is the multiplier for the book_spread
+
+        book_target = self.spread_mult * book_spread        
+        sigma = realized_vol(self._mids)
+
+        # width is target width plus a volatility addon
+
+        width = max(floor, book_target) + self.vol_mult * sigma
+
+        # cap by max_spread or floor
+
+        cap = max(self.max_spread, floor)
+        
+        # return width, unless it is greater than the cap
+
+        return min(cap, width)
 
     def observe_events(self, events):
         
-        # Book updates inside the 5s horizon. They are past data for the next decision.
-        
+        """
+        Book updates inside the 5s horizon. They are past data for the next decision.
+        """
+
         if self.fill_scorer is None:
             return
         
         for event in events:
             self.fill_scorer.observe_update(event["t"], event["mid"], event["trades"])
 
+ HERE
+ HRERE
+ HERE
+
+
+
+
+
     def _edge(self, side, price, reserved):
-        # Fee-adjusted distance from the reservation. Positive means the fill
-        # still improves the maker's indifference price after the fee.
+
+        """
+        Fee-adjusted distance from the reservation. Positive means the fill
+        still improves the maker's indifference price after the fee.
+        """
+
         if side == "buy":
             return reserved - price * (1.0 + self.fee)
         return price * (1.0 - self.fee) - reserved
@@ -187,6 +195,13 @@ class MarketMaker:
         best_bid = bids[0][0]
         best_ask = asks[0][0]
         candidates = []
+
+        TOUCH_PLACEMENTS = (
+            ("join", 0),
+            ("improve", 1),
+            ("behind", -1),
+        )
+
         for quote_type, ticks in TOUCH_PLACEMENTS:
             if side == "buy":
                 price = round(best_bid + ticks * TICK_SIZE, 2)
@@ -237,12 +252,15 @@ class MarketMaker:
         }
 
     def place_orders(self, market_data):
+
         mid = self.get_fair_price(market_data)
         if mid <= 0:
             self.last_spread = self.spread
             return []
 
-        self._update_vol(mid)
+        if mid > 0:
+            self._mids.append(mid)
+
         spread = self.quote_spread(market_data)
         self.last_spread = spread
 

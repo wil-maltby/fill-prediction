@@ -30,6 +30,12 @@ import os
 # ticks_from_mid is half-spread in ticks minus ticks_from_touch, and it correlates
 # 0.997 with spread_bps here, so the spread is represented once.
 
+
+SPLIT DIFFERENT MODELS INTO THEIR OWN FILES
+# Brier Score Loss measures the accuracy of predicted probabilities. It is essentially the Mean Squared Error (MSE) applied to probabilities.
+# Log Loss measures how close a model's predicted probabilities are to the true labels, heavily penalizing confident wrong answers.
+
+
 NUMERIC_FEATURES = [
     "spread_bps",
     "queue_ahead",

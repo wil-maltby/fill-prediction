@@ -7,8 +7,9 @@
 # The point where you stop being a two-way maker and start working out of the position.
 # One way is to set it to a third of desired max inventory.
 
-# spread is now the quote floor and the reference width for alpha/kappa.
-# Live quotes track spread_mult * market BBO, plus a vol addon, capped at max_spread.
+# spread is the minimum full quote width and the reference width for alpha/kappa.
+# Live quotes track spread_mult * market BBO, plus a vol addon, floored by
+# max(spread, 2 * fee * mid) and capped at max(max_spread, floor).
 
 spread = 0.27
 spread_mult = 0.85
