@@ -210,14 +210,16 @@ class OrderBook:
     def collect_trades(self, t0, horizon_ms):
 
         """
-        Apply every message with clock <= t0 + horizon_ms
-        Trades inferred from those messages are stamped with that clock
+        Apply every message with clock <= t0 + horizon_ms.
+        Returned trades are those with t0 < clock <= t0 + horizon_ms.
+        Same-timestamp trades still update the book and the event tape.
         Covered is False when the replay ends first
         """
     
         # calculate the end time and initialize tracker variables
 
-        t1 = int(t0) + int(horizon_ms)
+        t0 = int(t0)
+        t1 = t0 + int(horizon_ms)
         trades = []
         events = []
         covered = False
@@ -254,11 +256,14 @@ class OrderBook:
                 stamped = dict(trade)
                 stamped["t"] = clock
                 msg_trades.append(stamped)
-
-            # add the msg_trades list to the trades list to continuously
-            # build the list of trades over the horizon
             
-            trades.extend(msg_trades)
+            # add the msg_trades list to the trades list to continuously build list of trades over horizon
+            # Quotes placed at t0 can only be filled by later trades.
+            # Messages at clock <= t0 still have to be applied so the book
+            # and the fill-score events stay current.
+
+            if clock > t0:
+                trades.extend(msg_trades)
 
             # if there's no next message, update this iteration's events and break
 

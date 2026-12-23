@@ -11,6 +11,39 @@ from utils import *
 import json
 import os
 
+def trades_in_horizon(trades, t0, horizon_ms):
+    
+    """
+    Trades with t0 < t <= t0 + horizon_ms. Trades must be in time order.
+    """
+    
+    # define time period
+    
+    t0 = int(t0)
+    t1 = t0 + int(horizon_ms)
+
+    # keep trades within the time period
+
+    kept = []
+
+    # iterate over the trades
+
+    for trade in trades:
+
+        # get the trade timestamp
+
+        ts = int(trade.get("t"))
+        
+        if ts <= t0:
+            continue
+        
+        if ts > t1:
+            break
+        
+        kept.append(trade)
+    
+    return kept
+
 # Hypothetical maker size. Queue features are relative to this; matches main.py.
 ORDER_SIZE = 1.0
 

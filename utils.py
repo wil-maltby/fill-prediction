@@ -25,28 +25,6 @@ def queue_ahead(side, price, bids, asks):
     return 0.0
 
 
-def trades_in_horizon(trades, t0, horizon_ms):
-    
-    """
-    Trades with t0 < t <= t0 + horizon_ms. trades must be in time order
-    """
-    
-    t0 = int(t0)
-    t1 = t0 + int(horizon_ms)
-    kept = []
-    for trade in trades:
-        ts = trade.get("t")
-        if ts is None:
-            continue
-        ts = int(ts)
-        if ts <= t0:
-            continue
-        if ts > t1:
-            break
-        kept.append(trade)
-    return kept
-
-
 def apply_side(book, levels, replace):
 
     """
@@ -133,10 +111,20 @@ def infer_trades(bids, asks, bid_updates, ask_updates):
 
 def top_levels(book, side, n=None):
 
+    """
+    Get the best bid or ask levels
+    """
+
+    # get the prices sorted (reverse if side is bid because they're descending)
+
     prices = sorted(book, reverse=(side == "bid"))
+
+    # truncate book to the top n levels
 
     if n is not None:
         prices = prices[:n]
     
+    # return the top levels
+
     return [(px, book[px]) for px in prices]
 

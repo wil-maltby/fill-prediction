@@ -41,7 +41,7 @@ if __name__ == "__main__":
 
     # fill model decides which orders get filled
 
-    fill_simulator = FillSimulator(horizon_ms=HORIZON_MS)
+    fill_simulator = FillSimulator()
 
     # variables for progress & results tracking
 
@@ -174,7 +174,6 @@ if __name__ == "__main__":
         fills = fill_simulator.match(
             quotes,
             trades,
-            t0=t0,
             best_bid=best_bid_px,
             best_ask=best_ask_px,
             best_bid_sz=best_bid_sz,
