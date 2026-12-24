@@ -20,3 +20,6 @@ ob_data/
 
 # Plots
 *.png
+
+# CSV Results
+*.csv
