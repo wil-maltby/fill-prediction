@@ -1,0 +1,2 @@
+start_ts,end_ts,horizon_ms,order_size,spread,spread_mult,max_spread,vol_window,vol_mult,q_max,q_star,alpha,kappa,fee,model_path,steps,orders,fills,position,wealth,avg_quoted,avg_market,model_quotes,legacy_quotes,avg_model_p_fill
+1787202000169,1787633945669,5000,1.0,0.27,0.85,1.5,50,3.0,15.0,7.5,0.009000000000000001,0.009000000000000001,0.0005,,72709,145418,16617,120.03780000000036,359.44492016212644,1.1145313867343536,0.9404513884113386,,,

@@ -30,11 +30,8 @@ import os
 # ticks_from_mid is half-spread in ticks minus ticks_from_touch, and it correlates
 # 0.997 with spread_bps here, so the spread is represented once.
 
-
-SPLIT DIFFERENT MODELS INTO THEIR OWN FILES
 # Brier Score Loss measures the accuracy of predicted probabilities. It is essentially the Mean Squared Error (MSE) applied to probabilities.
 # Log Loss measures how close a model's predicted probabilities are to the true labels, heavily penalizing confident wrong answers.
-
 
 NUMERIC_FEATURES = [
     "spread_bps",
@@ -348,7 +345,11 @@ def fmt_importance(names, scores):
 
 
 def save_fill_model(model, scaler, path=None, n_trees=None):
-    path = path or MODEL_PATH
+    path = path or SAVE_MODEL_PATH
+    if os.path.abspath(path) == os.path.abspath(MODEL_PATH):
+        raise ValueError(
+            f"SAVE_MODEL_PATH must differ from MODEL_PATH so training does not overwrite {MODEL_PATH}"
+        )
     os.makedirs(os.path.dirname(path), exist_ok=True)
     joblib.dump(
         {
@@ -420,6 +421,7 @@ def _diff_stdev(values):
 
 
 class FillScorer:
+    
     """P(fill within 5s) for the join / improve / behind quotes the model was trained on.
 
     History follows transform_db: the current book is included, and lookbacks use only
@@ -658,8 +660,8 @@ def main():
     print(fmt_importance(names, xgb_model.feature_importances_))
     print()
     print(fmt_coefficients(names, logit.coef_.ravel(), float(logit.intercept_[0])))
-    log_progress(f"saving model to {MODEL_PATH}")
-    saved = save_fill_model(xgb_model, scaler, n_trees=n_trees)
+    log_progress(f"saving model to {SAVE_MODEL_PATH}")
+    saved = save_fill_model(xgb_model, scaler, path=SAVE_MODEL_PATH, n_trees=n_trees)
     print()
     print(f"saved xgboost model ({n_trees} trees) to {saved}")
     log_progress("done")

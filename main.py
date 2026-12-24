@@ -31,7 +31,7 @@ if __name__ == "__main__":
         alpha=alpha,
         start_ts=start_ts,
         end_ts=end_ts,
-        fee=0.0004, #0.001,
+        fee=0.0005,
         spread_mult=spread_mult,
         max_spread=max_spread,
         vol_window=vol_window,
@@ -277,9 +277,9 @@ if __name__ == "__main__":
     }
 
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    results_path = f"results/results_{stamp}.csv"
+    results_path = f"fill-prediction/results/results_{stamp}.csv"
 
-    with results_path.open("w", newline="") as results_file:
+    with open(results_path, "w", newline="") as results_file:
         
         writer = csv.DictWriter(results_file, fieldnames=list(row.keys()))
         writer.writeheader()
@@ -289,9 +289,7 @@ if __name__ == "__main__":
     #   Results Charting
     # =============================================================================================
 
-    fig, axes = plt.subplots(4, 1, figsize=(12, 12), sharex=True)
-
-    ax = axes[0]
+    fig, ax = plt.subplots(figsize=(12, 5))
     ax.plot(steps, mids, color="black", linewidth=1.4, label="Mid")
     ax.plot(steps, reservations, color="purple", linewidth=1.0, linestyle="--", label="Reservation")
     ax.scatter(buy_orders_x, buy_orders_y, s=10, alpha=0.35, color="green", label="Buy orders")
@@ -304,28 +302,54 @@ if __name__ == "__main__":
         sell_fills_x, sell_fills_y, s=36, marker="v", color="red",
         edgecolors="black", linewidths=0.4, zorder=5, label="Sell fills",
     )
+    ax.set_xlabel("Step")
     ax.set_ylabel("Price")
     ax.set_title("Market price, reservation, and maker orders")
     ax.legend(loc="best")
     ax.grid(True, alpha=0.3)
-
-    axes[1].plot(steps, positions, color="steelblue", linewidth=1.2)
-    axes[1].axhline(0, color="black", linewidth=0.8, alpha=0.5)
-    axes[1].set_ylabel("Inventory")
-    axes[1].grid(True, alpha=0.3)
-
-    axes[2].plot(steps, wealth, color="black", linewidth=1.2, label="Marked wealth")
-    axes[2].plot(steps, cash, color="gray", linewidth=1.0, linestyle="--", label="Cash")
-    axes[2].set_ylabel("PnL")
-    axes[2].legend(loc="best")
-    axes[2].grid(True, alpha=0.3)
-
-    axes[3].plot(steps, market_spreads, color="gray", linewidth=1.0, label="Market spread")
-    axes[3].plot(steps, quoted_spreads, color="darkorange", linewidth=1.2, label="Quoted spread")
-    axes[3].set_xlabel("Step")
-    axes[3].set_ylabel("Spread")
-    axes[3].legend(loc="best")
-    axes[3].grid(True, alpha=0.3)
-
     plt.tight_layout()
-    fig.savefig("results/market_maker_output.png")
+    fig.savefig("fill-prediction/results/market_price.png")
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(12, 5))
+    ax.plot(steps, positions, color="steelblue", linewidth=1.2)
+    ax.axhline(0, color="black", linewidth=0.8, alpha=0.5)
+    ax.set_xlabel("Step")
+    ax.set_ylabel("Inventory")
+    ax.set_title("Inventory")
+    ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    fig.savefig("fill-prediction/results/inventory.png")
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(12, 5))
+    ax.plot(steps, wealth, color="black", linewidth=1.2)
+    ax.set_xlabel("Step")
+    ax.set_ylabel("PnL")
+    ax.set_title("Marked wealth")
+    ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    fig.savefig("fill-prediction/results/wealth.png")
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(12, 5))
+    ax.plot(steps, cash, color="gray", linewidth=1.2)
+    ax.set_xlabel("Step")
+    ax.set_ylabel("PnL")
+    ax.set_title("Cash")
+    ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    fig.savefig("fill-prediction/results/cash.png")
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(12, 5))
+    ax.plot(steps, market_spreads, color="gray", linewidth=1.0, label="Market spread")
+    ax.plot(steps, quoted_spreads, color="darkorange", linewidth=1.2, label="Quoted spread")
+    ax.set_xlabel("Step")
+    ax.set_ylabel("Spread")
+    ax.set_title("Spread")
+    ax.legend(loc="best")
+    ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    fig.savefig("fill-prediction/results/spread.png")
+    plt.close(fig)

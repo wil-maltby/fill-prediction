@@ -23,11 +23,12 @@ q_star = q_max / 2
 alpha = (spread / 2) / q_max
 kappa = (spread / 2) / q_star - alpha
 
-# start_ts = 1787202000169 # testing window start "2026-08-20"
+start_ts = 1787202000169 # testing window start "2026-08-20"
 # end_ts = 1787633945669 # testing window end "2026-08-24"
+end_ts = 1788220800869 # testing window end "2026-08-31"
 
-start_ts = 1787270400770 # short testing window start
-end_ts = 1787356800771 # short testing window end
+# start_ts = 1787270400770 # short testing window start
+# end_ts = 1787356800771 # short testing window end
 
 
 # ====================================================================================================
@@ -44,7 +45,11 @@ train_end_ts = 1785974394869
 # Backtest in main.py starts at this instant. Keep it out of the trainer.
 test_end_ts = 1787202000169
 
-MODEL_PATH = "models/fill_xgb_2.joblib"
+# Loaded by the market maker. Training does not write this file.
+MODEL_PATH = "fill-prediction/models/fill_xgb_v1.0.joblib"
+
+# Written by fill_score_model.py. Keep this different from MODEL_PATH.
+SAVE_MODEL_PATH = "fill-prediction/models/fill_xgb_v2.0.joblib"
 
 # Feature construction below matches transform_db.feature_row / orient_features.
 TRAIN_ORDER_SIZE = 1.0

@@ -152,31 +152,33 @@ class MarketMaker:
         for event in events:
             self.fill_scorer.observe_update(event["t"], event["mid"], event["trades"])
 
- HERE
- HRERE
- HERE
-
-
-
-
-
     def _edge(self, side, price, reserved):
 
         """
-        Fee-adjusted distance from the reservation. Positive means the fill
-        still improves the maker's indifference price after the fee.
+        Fee-adjusted distance from reservation to quote price
+        Positive means the fill improves the maker's indifference price after the fee
         """
 
         if side == "buy":
-            return reserved - price * (1.0 + self.fee)
-        return price * (1.0 - self.fee) - reserved
-
+            edge = reserved - price * (1.0 + self.fee)
+        else:
+            edge = price * (1.0 - self.fee) - reserved
+        
+        return edge
+    
     def _legacy_order(self, side, reserved, spread):
+
+        """
+        Place a legacy order if the fill scoring model is not available
+        """
+        
         if side == "buy":
             price = round(reserved - spread / 2, 2)
         else:
             price = round(reserved + spread / 2, 2)
+        
         self.legacy_quotes += 1
+        
         return {
             "side": side,
             "price": price,
@@ -186,63 +188,111 @@ class MarketMaker:
         }
 
     def _touch_candidates(self, side, market_data):
-        # The booster only knows these three prices. A quote many ticks back is
-        # outside that support, so it is not scored as "behind".
-        bids = market_data.get("bids") or []
-        asks = market_data.get("asks") or []
-        if not bids or not asks:
-            return []
+
+        """
+        The scoring model only knows these three prices, so this function returns 
+        the three possible quotes.
+        """
+
+        bids = market_data.get("bids")
+        asks = market_data.get("asks")
+
         best_bid = bids[0][0]
         best_ask = asks[0][0]
         candidates = []
 
-        TOUCH_PLACEMENTS = (
+        # touch placements are the three possible placements of a quote
+        # relative to the best bid and offer
+
+        touch_placements = (
             ("join", 0),
             ("improve", 1),
             ("behind", -1),
         )
 
-        for quote_type, ticks in TOUCH_PLACEMENTS:
+        for quote_type, ticks in touch_placements:
+
+            # if the side is buy, the price is the best bid plus the ticks
+            # if the side is sell, the price is the best ask minus the ticks
+
             if side == "buy":
+
                 price = round(best_bid + ticks * TICK_SIZE, 2)
                 if price >= best_ask:
                     continue
+            
             else:
+                
                 price = round(best_ask - ticks * TICK_SIZE, 2)
                 if price <= best_bid:
                     continue
+
+            # add the candidate to the list of candidates
+
             candidates.append({
                 "side": side,
                 "price": price,
                 "quote_type": quote_type,
             })
+        
         return candidates
 
     def _choose_side(self, side, market_data, reserved, spread):
-        # Among join / improve / behind, take the quote with the highest
-        # P(fill) * edge. A non-positive expected edge falls back to the
-        # reservation spread, which the fill model was not trained to score.
+
+        """
+        Among join / improve / behind, take the quote with the highest
+        P(fill) * edge. A non-positive expected edge falls back to the
+        reservation spread, which the fill model was not trained to score.
+        """
+
+        # get the three possible quotes if using the scoring model
+
         candidates = self._touch_candidates(side, market_data)
+        
+        # if there are no candidates (no scoring model), use the legacy order
+
         if not candidates:
             return self._legacy_order(side, reserved, spread)
 
+        # get the probabilities of filling the quotes
+
         probabilities = self.fill_scorer.probabilities(market_data, candidates)
+
+        # find the quote with the highest expected value, which is P(Fill) * Edge
+
         best = None
         best_ev = 0.0
         best_p = None
+        
+        # iterate over the quotes and probabilities side by side using zip (they're in same order)
+
         for quote, probability in zip(candidates, probabilities):
+
             p_fill = float(probability)
             edge = self._edge(side, quote["price"], reserved)
             ev = p_fill * edge
+            
+            # update the best quote if the expected value is higher
+
             if ev > best_ev:
+
                 best = quote
                 best_ev = ev
                 best_p = p_fill
+        
+        # if no quote has a positive expected value, use the legacy order
+
         if best is None:
+            
             return self._legacy_order(side, reserved, spread)
+
+        # update the model quotes and p_fill sum
 
         self.model_quotes += 1
         self.model_p_fill_sum += best_p
+        
+        # return the best quote
+
         return {
             "side": side,
             "price": best["price"],
@@ -253,45 +303,81 @@ class MarketMaker:
 
     def place_orders(self, market_data):
 
+        """
+        Place orders based on the market data
+        """
+
+        # get fair price (either mid or microprice)
+
         mid = self.get_fair_price(market_data)
+
+        # if the mid <= 0, place no orders
+
         if mid <= 0:
             self.last_spread = self.spread
             return []
 
+        # append the mid to the mids deque
+
         if mid > 0:
             self._mids.append(mid)
+
+        # get the spread for our quotes
 
         spread = self.quote_spread(market_data)
         self.last_spread = spread
 
+        # get necessary market data
+
         reserved = self.reservation_price(mid, market_data.get("ts"))
         book_mid = market_data.get("mid_price")
         clock = market_data.get("clock", market_data.get("ts"))
-        if self.fill_scorer is None or clock is None or book_mid is None or book_mid <= 0:
-            bid = round(reserved - spread / 2, 2)
-            ask = round(reserved + spread / 2, 2)
+
+        # if the fill scorer is not available, or the book mid <= 0, place legacy orders
+
+        if self.fill_scorer is None or book_mid <= 0:
+            
             return [
-                {'side': 'buy', 'price': bid, 'size': self.order_size},
-                {'side': 'sell', 'price': ask, 'size': self.order_size}
+                self._legacy_order("buy", reserved, spread),
+                self._legacy_order("sell", reserved, spread),
             ]
+
+        # note the decision book
 
         self.fill_scorer.note_decision_book(clock, book_mid)
 
+        # choose the best candidate for each side using the scoring model
+
         orders = [
-            self._choose_side(side, market_data, reserved, spread)
-            for side in ("buy", "sell")
+            self._choose_side("buy", market_data, reserved, spread),
+            self._choose_side("sell", market_data, reserved, spread)
         ]
+
+        # update the last spread
+
         buy = orders[0]["price"]
         ask = orders[1]["price"]
         self.last_spread = round(ask - buy, 2)
+        
+        # return the orders
+
         return orders
 
     def on_trade(self, trade):
+        
+        """
+        Update the maker's position and cash based on the trade
+        """
+
         price = trade['price']
         size = trade['size']
+        
         if trade['side'] == 'buy':
+
             self.position += size
             self.cash -= price * size * (1 + self.fee)
+
         elif trade['side'] == 'sell':
+
             self.position -= size
             self.cash += price * size * (1 - self.fee)
