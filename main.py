@@ -36,7 +36,7 @@ if __name__ == "__main__":
         max_spread=max_spread,
         vol_window=vol_window,
         vol_mult=vol_mult,
-        fill_model_path=MODEL_PATH,
+        fill_model_path=None #MODEL_PATH,
     )
 
     # fill model decides which orders get filled
