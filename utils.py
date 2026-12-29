@@ -1,6 +1,9 @@
 
 
 def cents(price):
+
+    "Convert a price to cents"
+    
     return round(float(price), 2)
 
 

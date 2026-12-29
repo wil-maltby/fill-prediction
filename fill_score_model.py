@@ -24,12 +24,6 @@ import psycopg
 import time
 import os
 
-# Known at decision time. Identifiers, absolute prices, and the label are excluded.
-# touch_hit_rate_1s duplicates trade_count_1s. ticks_from_touch and inside_spread
-# duplicate quote_type. order_size and tick_size are constants in this build.
-# ticks_from_mid is half-spread in ticks minus ticks_from_touch, and it correlates
-# 0.997 with spread_bps here, so the spread is represented once.
-
 # Brier Score Loss measures the accuracy of predicted probabilities. It is essentially the Mean Squared Error (MSE) applied to probabilities.
 # Log Loss measures how close a model's predicted probabilities are to the true labels, heavily penalizing confident wrong answers.
 
@@ -359,7 +353,7 @@ def save_fill_model(model, scaler, path=None, n_trees=None):
             "dummy_specs": list(DUMMY_SPECS),
             "n_trees": n_trees,
             "train_end_ts": train_end_ts,
-            "order_size": TRAIN_ORDER_SIZE,
+            "order_size": order_size,
         },
         path,
     )
@@ -532,7 +526,7 @@ class FillScorer:
         queue = float(queue_ahead(side, price, market_data.get("bids"), market_data.get("asks")))
         if quote.get("quote_type") == "improve":
             queue = 0.0
-        size = TRAIN_ORDER_SIZE
+        size = order_size
         raw = {
             "spread_bps": shared["spread_bps"],
             "queue_ahead": queue,

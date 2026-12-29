@@ -52,14 +52,14 @@ MODEL_PATH = "fill-prediction/models/fill_xgb_v1.0.joblib"
 SAVE_MODEL_PATH = "fill-prediction/models/fill_xgb_v2.0.joblib"
 
 # Feature construction below matches transform_db.feature_row / orient_features.
-TRAIN_ORDER_SIZE = 1.0
 TICK_SIZE = 0.01
 DEPTH_LEVELS = 5
 VOL_WINDOW = 50
 LOOKBACK_1S_MS = 1000
 LOOKBACK_5S_MS = 5000
 TRADE_STALE_MS = 60_000
-HIST_MAXLEN = 10_000
+HIST_MAXLEN = 10_000 # the deque used for our lookback time series never holds more than 10K items
+WRITE_BATCH = 3_000
 
 # Last 10% of training timestamps pick XGBoost's tree count. The test set is not used.
 EARLY_STOP_FRACTION = 0.90

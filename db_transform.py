@@ -1,68 +1,19 @@
 from pyspark.sql.types import DoubleType, IntegerType, LongType, StringType, StructField, StructType, TimestampType
-from fill_model import HORIZON_MS, FillModel, queue_ahead, trades_in_horizon
+from fill_simulator import FillSimulator
 from datetime import datetime, timezone
 from pyspark.sql import SparkSession
 from dotenv import load_dotenv
-from maker import realized_vol
 from itertools import groupby
 from collections import deque
 from pyspark.sql import Row
+from parameters import *
 from utils import *
 import json
 import os
 
-def trades_in_horizon(trades, t0, horizon_ms):
-    
-    """
-    Trades with t0 < t <= t0 + horizon_ms. Trades must be in time order.
-    """
-    
-    # define time period
-    
-    t0 = int(t0)
-    t1 = t0 + int(horizon_ms)
-
-    # keep trades within the time period
-
-    kept = []
-
-    # iterate over the trades
-
-    for trade in trades:
-
-        # get the trade timestamp
-
-        ts = int(trade.get("t"))
-        
-        if ts <= t0:
-            continue
-        
-        if ts > t1:
-            break
-        
-        kept.append(trade)
-    
-    return kept
-
-# Hypothetical maker size. Queue features are relative to this; matches main.py.
-ORDER_SIZE = 1.0
-
-# AAVEUSDC prints to cents. Quotes and tick distances are rounded to this grid.
-TICK_SIZE = 0.01
-
-# Top-of-book levels summed into depth_5 features.
-DEPTH_LEVELS = 5
-
-# Same window as BasicMarketMaker.realized_vol: stdev of successive mid changes.
-VOL_WINDOW = 50
-
-# Lookbacks for short-horizon flow / return features, in milliseconds.
-LOOKBACK_1S_MS = 1000
-LOOKBACK_5S_MS = 5000
-
-WRITE_BATCH = 3_000
-
-# Establish full feature schema here for the dataframe that will be created
+# ====================================================================================================
+#    Feature Schema
+# ====================================================================================================
 
 FEATURE_SCHEMA = StructType(
     [
@@ -78,62 +29,48 @@ FEATURE_SCHEMA = StructType(
         StructField("order_size", DoubleType(), False),
         StructField("tick_size", DoubleType(), False),
         StructField("mid", DoubleType(), True),
-        StructField("microprice", DoubleType(), True),
+        StructField("microprice", DoubleType(), True), # weighted average of best bid and best ask
         StructField("spread", DoubleType(), True),
         StructField("spread_bps", DoubleType(), True),
         StructField("best_bid", DoubleType(), True),
         StructField("best_ask", DoubleType(), True),
         StructField("best_bid_sz", DoubleType(), True),
         StructField("best_ask_sz", DoubleType(), True),
-        # Distance of the hypothetical quote from the current same-side touch, in ticks.
-        # +1 = improve (inside the spread), 0 = join the touch, -1 = sit one tick behind.
-        StructField("ticks_from_touch", IntegerType(), False),
-        # How many ticks the quote sits from mid, signed so larger => more passive.
-        # Buy: (mid - quote) / tick. Sell: (quote - mid) / tick.
-        StructField("ticks_from_mid", DoubleType(), True),
-        # Standing size already at the quote price when we would arrive. Improve => 0
-        # (new price). Join => displayed touch size (we assume back of queue). Behind =>
-        # size already resting one tick off the touch.
-        StructField("queue_ahead", DoubleType(), False),
-        # queue_ahead / (queue_ahead + order_size). Closer to 1 means more size to burn
-        # before a FIFO fill.
-        StructField("queue_ahead_frac", DoubleType(), False),
-        StructField("inside_spread", IntegerType(), False),
-        # Touch imbalance (bid_sz - ask_sz) / (bid_sz + ask_sz). Positive => bid-heavy,
-        # so a resting bid is less likely to be hit and a resting ask more likely.
-        StructField("imbalance", DoubleType(), True),
-        # Same quantity flipped so +1 always means more size on our side of the touch.
-        StructField("same_side_imbalance", DoubleType(), True),
+        StructField("ticks_from_touch", IntegerType(), False), # distance of the hypothetical quote from the current same-side touch, in ticks
+        StructField("ticks_from_mid", DoubleType(), True), # number of ticks the quote sits from mid, signed so larger => more passive.
+        StructField("queue_ahead", DoubleType(), False), # standing size already at the quote price when we would arrive. Improve => 0 (new price). Join => displayed touch size (we assume back of queue). Behind => size already resting one tick off the touch.
+        StructField("queue_ahead_frac", DoubleType(), False), # queue_ahead / (queue_ahead + order_size). Closer to 1 means more size to burn before a FIFO fill.
+        StructField("inside_spread", IntegerType(), False), # 1 if the quote is inside the spread, 0 otherwise
+        StructField("imbalance", DoubleType(), True), # touch imbalance (bid_sz - ask_sz) / (bid_sz + ask_sz). Positive => bid-heavy, so a resting bid is less likely to be hit and a resting ask more likely.
+        StructField("same_side_imbalance", DoubleType(), True), # same_side_imbalance = imbalance if side == "buy" else -imbalance
         StructField("same_side_touch_sz", DoubleType(), True),
         StructField("opp_side_touch_sz", DoubleType(), True),
-        # Sum of displayed size over the nearest DEPTH_LEVELS levels on each side.
-        StructField("same_side_depth_5", DoubleType(), True),
-        StructField("opp_side_depth_5", DoubleType(), True),
-        # microprice - mid. Positive => ask is thinner, buy pressure; negative => sell pressure.
-        StructField("micro_minus_mid", DoubleType(), True),
-        # Mid change over the past 1s (no lookahead). 0 if we do not yet have 1s of history.
-        StructField("mid_chg_1s", DoubleType(), False),
-        StructField("abs_mid_chg_1s", DoubleType(), False),
-        # Stdev of successive mid diffs over the last VOL_WINDOW reconstructed states.
-        StructField("realized_vol", DoubleType(), False),
-        # Book-update intensity: how many L2 messages arrived in the last 1s.
-        StructField("updates_1s", IntegerType(), False),
-        # Inferred BBO "trades" in the last 1s / 5s. These are touch shrinks, not a public tape.
-        StructField("trade_count_1s", IntegerType(), False),
+        StructField("same_side_depth_5", DoubleType(), True), # sum of displayed size over the nearest DEPTH_LEVELS levels on each side.
+        StructField("opp_side_depth_5", DoubleType(), True), # sum of displayed size over the nearest DEPTH_LEVELS levels on the opposite side.
+        StructField("micro_minus_mid", DoubleType(), True), # microprice - mid. Positive => ask is thinner, buy pressure; negative => sell pressure.
+        StructField("mid_chg_1s", DoubleType(), False), # mid change over the past 1s (no lookahead). 0 if we do not yet have 1s of history.
+        StructField("abs_mid_chg_1s", DoubleType(), False), # absolute value of mid change over the past 1s
+        StructField("realized_vol", DoubleType(), False), # stdev of successive mid diffs over the last VOL_WINDOW reconstructed states.
+        StructField("updates_1s", IntegerType(), False), # book-update intensity: how many L2 messages arrived in the last 1s.
+        StructField("trade_count_1s", IntegerType(), False), # inferred BBO "trades" in the last 1s / 5s. These are touch shrinks, not a public tape.
         StructField("trade_count_5s", IntegerType(), False),
-        StructField("touch_hit_rate_1s", DoubleType(), False),
-        # Signed inferred flow over 5s: (buy_vol - sell_vol) / (buy_vol + sell_vol).
-        # Aggressor buy volume lifts asks; that should raise P(fill) for a resting bid.
+        StructField("touch_hit_rate_1s", DoubleType(), False), # signed inferred flow over 5s: (buy_vol - sell_vol) / (buy_vol + sell_vol). Aggressor buy volume lifts asks; that should raise P(fill) for a resting bid.
         StructField("aggressor_imbalance_5s", DoubleType(), False),
-        StructField("time_since_trade_ms", LongType(), False),
-        StructField("seconds_of_day", DoubleType(), True),
-        # 1 if FillModel would fill any size within HORIZON_MS.
-        StructField("filled_5s", IntegerType(), False),
+        StructField("time_since_trade_ms", LongType(), False), # time since the last trade
+        StructField("seconds_of_day", DoubleType(), True), # seconds of the day
+        StructField("filled_5s", IntegerType(), False), # 1 if FillSimulator would fill any size within HORIZON_MS.
     ]
 )
 
+# ====================================================================================================
+#    Helper Functions
+# ====================================================================================================
 
 def count_since(times, now, lookback_ms):
+
+    """
+    Count number of timestamps within the lookback window.
+    """
     
     cutoff = now - lookback_ms
     n = 0
@@ -151,10 +88,14 @@ def count_since(times, now, lookback_ms):
 
 def flow_since(trades, now, lookback_ms):
 
+    """
+    Count number of trades within the lookback window.
+    """
+
     cutoff = now - lookback_ms
     count = 0
-    buy_vol = 0.0
-    sell_vol = 0.0
+    buy_volume = 0.0
+    sell_volume = 0.0
     
     for trade in reversed(trades):
         
@@ -169,15 +110,19 @@ def flow_since(trades, now, lookback_ms):
         count += 1
         
         if trade["side"] == "buy":
-            buy_vol += trade["size"]
+            buy_volume += trade["size"]
         
         else:
-            sell_vol += trade["size"]
+            sell_volume += trade["size"]
     
-    return count, buy_vol, sell_vol
+    return count, buy_volume, sell_volume
 
 
 def mid_at_or_before(mid_hist, target_t):
+
+    """
+    Find the mid at or before the target timestamp.
+    """
 
     for t, mid in reversed(mid_hist):
 
@@ -190,12 +135,15 @@ def mid_at_or_before(mid_hist, target_t):
 
 def quote_candidates(state):
 
-    # Only resting quotes. A buy at or through the ask is a take, not a 5s maker fill.
+    """
+    Generate two-sided (buy and sell) quote candidates for a given state.
+    """
 
     best_bid = state["best_bid"]
     best_ask = state["best_ask"]
-    tick = TICK_SIZE
     quotes = []
+
+    # quote placements we will consider relative to the current best bid and ask
 
     placements = (
         ("join", 0),
@@ -203,17 +151,27 @@ def quote_candidates(state):
         ("behind", -1),
     )
 
+    # iterate over the potential quote placements
+
     for quote_type, ticks_from_touch in placements:
-        buy_px = round(best_bid + ticks_from_touch * tick, 2)
-        sell_px = round(best_ask - ticks_from_touch * tick, 2)
+
+        # calculate the quote price for the current placement
+
+        buy_px = round(best_bid + ticks_from_touch * TICK_SIZE, 2)
+        sell_px = round(best_ask - ticks_from_touch * TICK_SIZE, 2)
+
+        # if the buy quote price is less than the best ask, keep it
 
         if buy_px < best_ask:
-            if quote_type == "join":
-                queue = state["best_bid_sz"]
-            elif quote_type == "improve":
-                queue = 0.0
-            else:
-                queue = state["behind_bid_sz"]
+
+            # set queue ahead based on the quote type
+
+            if quote_type == "join": queue = state["best_bid_sz"]
+            elif quote_type == "improve": queue = 0.0
+            else: queue = state["behind_bid_sz"]
+            
+            # append the buy quote
+
             quotes.append(
                 {
                     "side": "buy",
@@ -223,14 +181,19 @@ def quote_candidates(state):
                     "queue_ahead": queue,
                 }
             )
+        
+        # if the sell quote price is greater than the best bid, keep it
 
         if sell_px > best_bid:
-            if quote_type == "join":
-                queue = state["best_ask_sz"]
-            elif quote_type == "improve":
-                queue = 0.0
-            else:
-                queue = state["behind_ask_sz"]
+
+            # set queue ahead based on the quote type
+
+            if quote_type == "join": queue = state["best_ask_sz"]
+            elif quote_type == "improve": queue = 0.0
+            else: queue = state["behind_ask_sz"]
+            
+            # append the sell quote
+            
             quotes.append(
                 {
                     "side": "sell",
@@ -246,45 +209,50 @@ def quote_candidates(state):
 
 def feature_row(state, quote, past, future_trades, fill_model):
 
+    """
+    Generate a feature row for a given state and quote.
+    Uses the FillSimulator to determine if the quote would be filled within time horizon.
+    """
+
+    # base cols
+
+    t = state["t"]
     side = quote["side"]
     mid = state["mid"]
     spread = state["spread"]
     bid_sz = state["best_bid_sz"]
     ask_sz = state["best_ask_sz"]
+    queue = float(quote["queue_ahead"])
     depth = bid_sz + ask_sz
     imbalance = (bid_sz - ask_sz) / depth if depth > 0 else 0.0
+    
+    # side-dependent cols
+    
     same_side_imbalance = imbalance if side == "buy" else -imbalance
-    queue = float(quote["queue_ahead"])
-    t = state["t"]
+    ticks_from_mid = (mid - quote["quote_price"]) / TICK_SIZE if side == "buy" else (quote["quote_price"] - mid) / TICK_SIZE
+    same_touch = bid_sz if side == "buy" else ask_sz
+    opp_touch = ask_sz if side == "buy" else bid_sz
+    same_depth = state["bid_depth_5"] if side == "buy" else state["ask_depth_5"]
+    opp_depth = state["ask_depth_5"] if side == "buy" else state["bid_depth_5"]
 
-    if side == "buy":
-        ticks_from_mid = (mid - quote["quote_price"]) / TICK_SIZE if TICK_SIZE else 0.0
-        same_touch = bid_sz
-        opp_touch = ask_sz
-        same_depth = state["bid_depth_5"]
-        opp_depth = state["ask_depth_5"]
-    else:
-        ticks_from_mid = (quote["quote_price"] - mid) / TICK_SIZE if TICK_SIZE else 0.0
-        same_touch = ask_sz
-        opp_touch = bid_sz
-        same_depth = state["ask_depth_5"]
-        opp_depth = state["bid_depth_5"]
+    # time-dependent cols
+    
+    mid_1s = mid_at_or_before(past["mids"], t - LOOKBACK_1S_MS)                                         # mid at or before 1s ago
+    mid_chg_1s = (mid - mid_1s) if mid_1s is not None else 0.0                                          # mid change over the past 1s
+    trade_count_1s, _, _ = flow_since(past["trades"], t, LOOKBACK_1S_MS)                                # trade count over the past 1s
+    trade_count_5s, buy_vol_5s, sell_vol_5s = flow_since(past["trades"], t, LOOKBACK_5S_MS)             # trade count over the past 5s
+    flow_den = buy_vol_5s + sell_vol_5s                                                                 # denominator for aggressor imbalance
+    aggressor_imbalance_5s = (buy_vol_5s - sell_vol_5s) / flow_den if flow_den > 0 else 0.0             # aggressor imbalance over the past 5s
+    last_trade_t = past["trades"][-1]["t"] if past["trades"] else None                                  # timestamp of the last trade
+    time_since_trade_ms = int(min(t - last_trade_t, 60_000)) if last_trade_t is not None else 60_000    # time since the last trade in milliseconds
 
-    mid_1s = mid_at_or_before(past["mids"], t - LOOKBACK_1S_MS)
-    mid_chg_1s = (mid - mid_1s) if mid_1s is not None else 0.0
-    trade_count_1s, _, _ = flow_since(past["trades"], t, LOOKBACK_1S_MS)
-    trade_count_5s, buy_vol_5s, sell_vol_5s = flow_since(past["trades"], t, LOOKBACK_5S_MS)
-    flow_den = buy_vol_5s + sell_vol_5s
-    aggressor_imbalance_5s = (buy_vol_5s - sell_vol_5s) / flow_den if flow_den > 0 else 0.0
-    last_trade_t = past["trades"][-1]["t"] if past["trades"] else None
-    time_since_trade_ms = int(min(t - last_trade_t, 60_000)) if last_trade_t is not None else 60_000
+    # Bring in the FillSimulator to determine if the quote would be filled within the time horizon.
 
-    # One hypothetical quote per call so alternative placements do not share the tape.
     fills = fill_model.match(
         [{
             "side": side,
             "price": quote["quote_price"],
-            "size": ORDER_SIZE,
+            "size": order_size,
             "queue_ahead": queue,
         }],
         future_trades,
@@ -294,11 +262,18 @@ def feature_row(state, quote, past, future_trades, fill_model):
         best_bid_sz=bid_sz,
         best_ask_sz=ask_sz,
     )
+    
+    # label is 1 if the quote would be filled within the time horizon, 0 otherwise
+
     label = int(any(fill["size"] > 0 for fill in fills))
+    
+    # convert the timestamp to a datetime object
 
     event_time = None
     if t is not None:
         event_time = datetime.fromtimestamp(t / 1000.0, tz=timezone.utc).replace(tzinfo=None)
+
+    # return the feature row
 
     return {
         "ts": int(state["ts"]),
@@ -310,7 +285,7 @@ def feature_row(state, quote, past, future_trades, fill_model):
         "side": side,
         "quote_type": quote["quote_type"],
         "quote_price": float(quote["quote_price"]),
-        "order_size": float(ORDER_SIZE),
+        "order_size": float(order_size),
         "tick_size": float(TICK_SIZE),
         "mid": float(mid),
         "microprice": float(state["microprice"]),
@@ -323,7 +298,7 @@ def feature_row(state, quote, past, future_trades, fill_model):
         "ticks_from_touch": int(quote["ticks_from_touch"]),
         "ticks_from_mid": float(ticks_from_mid),
         "queue_ahead": queue,
-        "queue_ahead_frac": queue / (queue + ORDER_SIZE),
+        "queue_ahead_frac": queue / (queue + order_size),
         "inside_spread": int(quote["ticks_from_touch"] > 0),
         "imbalance": float(imbalance),
         "same_side_imbalance": float(same_side_imbalance),
@@ -348,27 +323,36 @@ def feature_row(state, quote, past, future_trades, fill_model):
 
 def snapshot_state(bids, asks, ts, cts, symbol, source_file, update_id):
 
+    """
+    Generate a snapshot state from the bids and asks.
+    """
+
+    # get the top n levels of the bid and ask books if not empty []
+
     bid_lvls = top_levels(bids, "bid", DEPTH_LEVELS)
     ask_lvls = top_levels(asks, "ask", DEPTH_LEVELS)
     if not bid_lvls or not ask_lvls:
         return None
+
+    # get the best bid and ask levels and the size
 
     best_bid, best_bid_sz = bid_lvls[0]
     best_ask, best_ask_sz = ask_lvls[0]
     if best_ask <= best_bid:
         return None
 
+    # calculate other values to explain the book
+
     mid = (best_bid + best_ask) / 2.0
     depth = best_bid_sz + best_ask_sz
     micro = (best_ask * best_bid_sz + best_bid * best_ask_sz) / depth if depth > 0 else mid
     behind_bid = round(best_bid - TICK_SIZE, 2)
     behind_ask = round(best_ask + TICK_SIZE, 2)
-    clock = cts if cts is not None else ts
 
     return {
-        "t": int(clock),
-        "ts": int(ts) if ts is not None else int(clock),
-        "cts": int(cts) if cts is not None else None,
+        "t": int(cts),
+        "ts": int(ts),
+        "cts": int(cts),
         "symbol": symbol,
         "source_file": source_file,
         "update_id": update_id,
@@ -386,7 +370,11 @@ def snapshot_state(bids, asks, ts, cts, symbol, source_file, update_id):
     }
 
 
-def reconstruct_group(rows):
+def create_time_series(rows):
+
+    """
+    Create a time series of states and trades from a set of rows.
+    """
 
     bids = {}
     asks = {}
@@ -396,17 +384,21 @@ def reconstruct_group(rows):
 
     for row in rows:
 
+        # get basic row info
+        # skip for overlapping update ids when switching files
+
         msg_type = row["type"]
         update_id = row["update_id"]
-        if last_u is not None and update_id is not None and update_id <= last_u:
+        if last_u is not None and update_id <= last_u:
             continue
 
-        bid_updates = json.loads(row["bids"]) # if row["bids"] else []
-        ask_updates = json.loads(row["asks"]) # if row["asks"] else []
+        bid_updates = json.loads(row["bids"])
+        ask_updates = json.loads(row["asks"])
 
         ts = row["ts"]
-        cts = row["cts"] if "cts" in row else None
-        clock = cts if cts is not None else ts
+        cts = row["cts"]
+
+        # if message is a delta, infer trades and add to the trades list
 
         if msg_type != "snapshot":
 
@@ -414,14 +406,19 @@ def reconstruct_group(rows):
 
             for trade in inferred:
 
-                trade["t"] = int(clock)
+                trade["t"] = int(cts)
                 trades.append(trade)
+
+        # apply the new levels to the book
 
         apply_side(bids, bid_updates, replace=(msg_type == "snapshot"))
         apply_side(asks, ask_updates, replace=(msg_type == "snapshot"))
 
-        if update_id is not None:
-            last_u = update_id
+        # update the last update id
+
+        last_u = update_id
+
+        # generate a snapshot state
 
         state = snapshot_state(
             bids,
@@ -433,6 +430,8 @@ def reconstruct_group(rows):
             update_id,
         )
 
+        # if not None, add to the states list
+
         if state is not None:
             states.append(state)
 
@@ -441,37 +440,43 @@ def reconstruct_group(rows):
 
 def emit_group_features(states, trades):
 
+    """
+    Emit features for a set of states and trades.
+    """
+
+    # if no states, do nothing
+
     if not states:
         return
 
-    max_t = states[-1]["t"]
-
-    # maxlen=10_000 means the deque never holds more than 10,000 items. 
     # Each append adds a new mid, trade, or timestamp on the right.
-    # Once it is full, the oldest item on the left is dropped automatically. 
-    # That keeps the lookbacks (past["mids"], past["trades"], and so on) bounded 
-    # without you having to delete old rows yourself.
+    # Once full, deque drops the oldest item on the left.
     
     past = {
-        "mids": deque(maxlen=10_000),
+        "mids": deque(maxlen=HIST_MAXLEN),
         "mid_values": deque(maxlen=VOL_WINDOW),
-        "update_times": deque(maxlen=10_000),
-        "trades": deque(maxlen=10_000),
+        "update_times": deque(maxlen=HIST_MAXLEN),
+        "trades": deque(maxlen=HIST_MAXLEN),
     }
 
-    trade_idx = 0
-    fill_model = FillModel()
+    # initialize the trade index, final timestamp, and fill simulator
 
-    for i, state in enumerate(states):
+    trade_idx = 0
+    max_t = states[-1]["t"]
+    fill_model = FillSimulator()
+
+    # iterate over the states
+
+    for state in states:
+
+        # check there's enough time left
 
         t = state["t"]
-
-        # Need a full 5s of subsequent book to label; drop the tail of each file.
-
-        if t + HORIZON_MS > max_t:
+        t1 = t + HORIZON_MS
+        if t1 > max_t:
             break
 
-        # add all trades that occur before the current state time to the past["trades"] deque
+        # add all trades that occur before the current state time to the deque
 
         while trade_idx < len(trades) and trades[trade_idx]["t"] <= t:
             
@@ -484,27 +489,37 @@ def emit_group_features(states, trades):
         past["mid_values"].append(state["mid"])
         past["update_times"].append(t)
 
-        # Same 5s window FillModel uses. The slice is already past t; match applies the horizon.
-        future_trades = trades_in_horizon(trades[trade_idx:], t, HORIZON_MS)
+        # keep only those within the horizon
+
+        future_trades = []
+
+        for trade in trades[trade_idx:]:
+
+            if trade["t"] > t1:
+                break
+
+            future_trades.append(trade)
+
+        # iterate over the quote candidates
+        # yielding a feature row for each so we can use an iterator
 
         for quote in quote_candidates(state):
 
             yield feature_row(state, quote, past, future_trades, fill_model)
 
 
-
 def write_batch(spark, batch, mode):
 
-    if not batch:
-        return
+    """
+    Write a batch of feature rows to the database using Spark.
+    """
 
-    df = spark.createDataFrame([Row(**row) for row in batch], schema=FEATURE_SCHEMA)
+    df = spark.createDataFrame(
+        [Row(**row) for row in batch],  # unpack dict into row object
+        schema=FEATURE_SCHEMA
+    )
 
-    # One partition so the JDBC save uses a single connection. Local[*] otherwise
-    # fans the batch out to one task per core, and those parallel sockets exhaust
-    # the kernel buffer (ENOBUFS: "No buffer space available").
-
-    df = df.coalesce(1)
+    df = df.coalesce(1)   # avoid crashing while writing in parallel
 
     (
         df
@@ -520,11 +535,14 @@ def write_batch(spark, batch, mode):
         .save()
     )
 
+
 def row_from_spark(spark_row):
 
-    # convert the spark row to a dictionary
+    """
+    convert the spark row to a dictionary
+    """
 
-    data = spark_row.asDict() if hasattr(spark_row, "asDict") else dict(spark_row)
+    data = spark_row.asDict()
 
     return {
         "ts": data.get("ts"),
@@ -541,6 +559,8 @@ def row_from_spark(spark_row):
 
 def main():
 
+    # start the spark session
+
     load_dotenv()
 
     spark = (
@@ -556,8 +576,10 @@ def main():
     # read in orderbook data from DB
 
     query = (
-        "(SELECT ts, cts, type, symbol, update_id, seq, bids, asks, source_file FROM public.orderbook "
-        "ORDER BY source_file, ts, update_id, seq) AS orderbook_src"
+        "(SELECT ts, cts, type, symbol, update_id, seq, bids, asks, source_file "
+        "FROM public.orderbook "
+        "ORDER BY source_file, ts, update_id, seq) "
+        "AS orderbook_src"
     )
     
     raw = (
@@ -587,17 +609,16 @@ def main():
     rows = (row_from_spark(spark_row) for spark_row in raw.toLocalIterator())
     row_count = 0
 
-    for _key, group in groupby(rows, key=lambda row: (row["symbol"], row["source_file"])):
+    # grouped rows are the rows being processed in the current group
 
-        # group_rows are the rows being processed in the current group
-        # turns the grouped messages into a time series of current books plus inferred trades.
-        # Snapshots reset the book; later rows are diffs
+    for _, group in groupby(rows, key=lambda row: (row["symbol"], row["source_file"])):
 
-        states, trades = reconstruct_group(list(group))
+        # turns the grouped messages into a time series of current books plus inferred trades
 
-        # For each reconstructed state, invent a few resting quotes (join / improve / behind) x (buy / sell) = 6 total quotes
-        # Predictors come from the past book. filled_5s comes from FillModel over the next 5 seconds.
-        # New columns are calculated here, inside feature_row()
+        states, trades = create_time_series(list(group))
+
+        # for each reconstructed state, invent a few resting quotes (join / improve / behind) x (buy / sell) = 6 total quotes
+        # calculate features for each quote and write in batches
 
         for feature_row in emit_group_features(states, trades):
 
@@ -613,7 +634,7 @@ def main():
                 batch = []
                 mode = "append"
     
-    # write any remaining rows to the database
+    # write any remaining rows to the database (didn't hit batch limit on last group)
 
     if batch:
 
